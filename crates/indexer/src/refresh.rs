@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use diesel::dsl::sql;
 use diesel::prelude::*;
+use diesel::query_dsl::methods::FilterDsl;
 use diesel::sql_types::Bool;
 use diesel_async::RunQueryDsl;
 use ton_dns_core::cell::{self, CellError, NftItemState};
@@ -20,6 +22,26 @@ use crate::{events, DbPool};
 // toncenter error. 500 addresses is comfortably under it.
 const CHUNK_SIZE: usize = 500;
 
+// Row-wise `IS DISTINCT FROM` between the decoded columns of the
+// conflicting (stored) row and the freshly-decoded `excluded` row,
+// deliberately omitting `address` (the conflict key, never different)
+// and `updated_at` (bookkeeping, not decoded data -- comparing it would
+// make this always true). `IS DISTINCT FROM` treats NULL = NULL as "not
+// distinct", unlike `<>`/`!=`, which is required here since most of
+// these columns are nullable.
+const UNCHANGED_FILTER: &str = "\
+    (domains.item_index, domains.name, domains.namespace, domains.owner_address, \
+     domains.last_fill_up_time, domains.auction_max_bid_address, \
+     domains.auction_max_bid_amount, domains.auction_end_time, domains.wallet_address, \
+     domains.site_adnl, domains.storage_bag_id, domains.next_resolver, \
+     domains.extra_records, domains.code_hash, domains.last_transaction_lt) \
+    IS DISTINCT FROM \
+    (excluded.item_index, excluded.name, excluded.namespace, excluded.owner_address, \
+     excluded.last_fill_up_time, excluded.auction_max_bid_address, \
+     excluded.auction_max_bid_amount, excluded.auction_end_time, excluded.wallet_address, \
+     excluded.site_adnl, excluded.storage_bag_id, excluded.next_resolver, \
+     excluded.extra_records, excluded.code_hash, excluded.last_transaction_lt)";
+
 /// Re-fetches raw account state for every domain worth re-checking and
 /// re-decodes it client-side (see `ton_dns_core::cell`), upserting the
 /// result. This is the path that keeps `last_fill_up_time`/auction state
@@ -29,20 +51,29 @@ const CHUNK_SIZE: usize = 500;
 /// to catch every state transition live.
 ///
 /// "Worth re-checking" throttles by *time since this row was last
-/// refreshed* (`updated_at`, stamped to `now()` on every refresh by both
-/// `Domain::from_chain` and the `set_updated_at` DB trigger -- no extra
-/// bookkeeping needed), not by expiry distance. An earlier version of
-/// this skipped domains "comfortably far from expiry", but that heuristic
-/// turned out not to shrink the real set much at all: most real mainnet
-/// `.ton` domains are already at or past their 1-year mark (registered
-/// years ago, never renewed), so "far from expiry" barely excluded
-/// anyone -- a refresh pass was still re-fetching essentially the whole
-/// table every 5 minutes. Time-since-last-check works regardless of
-/// *why* a domain is boring (far from expiry, already releasable,
-/// unsettled auction nobody's touched in months -- all of them), and
-/// directly bounds the per-pass workload: once the backlog is cleared,
-/// steady-state work is roughly total/REFRESH_THROTTLE-worth of domains
-/// per pass, not the whole table.
+/// checked*, tracked in `last_checked` (an in-memory, process-lifetime
+/// map the caller keeps across passes -- see `main.rs`), not by expiry
+/// distance. An earlier version of this skipped domains "comfortably far
+/// from expiry", but that heuristic turned out not to shrink the real set
+/// much at all: most real mainnet `.ton` domains are already at or past
+/// their 1-year mark (registered years ago, never renewed), so "far from
+/// expiry" barely excluded anyone -- a refresh pass was still re-fetching
+/// essentially the whole table every 5 minutes. Time-since-last-check
+/// works regardless of *why* a domain is boring (far from expiry, already
+/// releasable, unsettled auction nobody's touched in months -- all of
+/// them), and directly bounds the per-pass workload: once the backlog is
+/// cleared, steady-state work is roughly total/REFRESH_THROTTLE-worth of
+/// domains per pass, not the whole table.
+///
+/// This is deliberately *not* `updated_at` (which now only moves when a
+/// domain's decoded state actually changes, see the upsert below) --
+/// collapsing "last checked" and "last changed" into one column used to
+/// mean every refresh rewrote every row even when nothing on-chain had
+/// moved, which is what made `domains` the host's biggest disk writer
+/// (~8 GB WAL/day for a 0.5 GB table, see the originating issue).
+/// Tracking "checked" in memory instead of a column avoids reintroducing
+/// that: a `checked_at` column touched on every check would still rewrite
+/// every row every pass, just with a smaller payload.
 ///
 /// Two things always get checked regardless of the throttle: domains
 /// with `last_transaction_lt = 0` (discovery's marker for "never actually
@@ -52,20 +83,37 @@ const CHUNK_SIZE: usize = 500;
 /// moment and are worth catching promptly, unlike a long-settled or
 /// long-unsettled domain that only changes when a human takes a rare
 /// action.
-const REFRESH_THROTTLE: &str = "1 hour";
+const REFRESH_THROTTLE: chrono::Duration = chrono::Duration::hours(1);
 
-pub async fn run(client: &TonCenterClient, pool: &DbPool, collection_address: &str) -> Result<()> {
+pub async fn run(
+    client: &TonCenterClient,
+    pool: &DbPool,
+    collection_address: &str,
+    last_checked: &mut HashMap<TonAddress, DateTime<Utc>>,
+) -> Result<()> {
     tracing::info!("starting refresh pass");
     let mut conn = pool.get().await?;
-    let known: Vec<(TonAddress, i64)> = domains::table
-        .filter(sql::<Bool>(&format!(
-            "last_transaction_lt = 0 \
-             OR (auction_end_time IS NOT NULL AND now() <= auction_end_time) \
-             OR updated_at < now() - interval '{REFRESH_THROTTLE}'",
-        )))
-        .select((domains::address, domains::last_transaction_lt))
+    let all: Vec<(TonAddress, i64, Option<DateTime<Utc>>)> = domains::table
+        .select((
+            domains::address,
+            domains::last_transaction_lt,
+            domains::auction_end_time,
+        ))
         .load(&mut conn)
         .await?;
+
+    let now = Utc::now();
+    let known: Vec<(TonAddress, i64)> = all
+        .into_iter()
+        .filter(|(address, last_transaction_lt, auction_end_time)| {
+            *last_transaction_lt == 0
+                || auction_end_time.is_some_and(|end| now <= end)
+                || last_checked
+                    .get(address)
+                    .is_none_or(|checked| now - *checked >= REFRESH_THROTTLE)
+        })
+        .map(|(address, last_transaction_lt, _)| (address, last_transaction_lt))
+        .collect();
 
     if known.is_empty() {
         tracing::info!("no domains worth re-checking yet, skipping refresh");
@@ -91,6 +139,17 @@ pub async fn run(client: &TonCenterClient, pool: &DbPool, collection_address: &s
         );
         let addr_strings: Vec<String> = chunk.iter().map(|a| a.to_raw()).collect();
         let response = client.account_states(&addr_strings).await?;
+
+        // Stamp every address we just asked toncenter about as checked,
+        // regardless of whether its state decodes cleanly or turns out
+        // unchanged below -- "checked" only means "we looked", it must
+        // not depend on what we found, or a domain whose content
+        // permanently fails to decode would get retried every single
+        // pass forever instead of backing off like everything else.
+        let checked_at = Utc::now();
+        for address in chunk {
+            last_checked.insert(*address, checked_at);
+        }
 
         for account in response.accounts {
             let Some(data_boc) = account.decode_data_boc()? else {
@@ -179,14 +238,27 @@ pub async fn run(client: &TonCenterClient, pool: &DbPool, collection_address: &s
                 last_transaction_lt,
             );
 
-            diesel::insert_into(domains::table)
+            // Guard the DO UPDATE with an explicit "did anything actually
+            // change" check: without it, Postgres writes a brand new row
+            // version (full row plus WAL) on every single refresh even
+            // when every decoded value is identical to what's already
+            // stored -- with ~200k domains re-checked roughly hourly,
+            // that was the dominant source of the write amplification
+            // described in the originating issue. `updated_at` is
+            // deliberately left out of the comparison (it's bookkeeping,
+            // not decoded data): when the filter is false, Postgres skips
+            // the UPDATE (and its `set_updated_at` trigger) entirely, so
+            // `updated_at` now only moves when the row's data genuinely
+            // did.
+            let rows_changed = diesel::insert_into(domains::table)
                 .values(&domain)
                 .on_conflict(domains::address)
                 .do_update()
                 .set(&domain)
+                .filter(sql::<Bool>(UNCHANGED_FILTER))
                 .execute(&mut conn)
                 .await?;
-            updated += 1;
+            updated += rows_changed;
 
             // `old == 0` means this is the domain's first-ever successful
             // refresh (0 is discovery's placeholder, see discovery.rs) --

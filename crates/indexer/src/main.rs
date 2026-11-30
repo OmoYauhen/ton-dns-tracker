@@ -84,9 +84,9 @@ async fn main() -> anyhow::Result<()> {
         })
     };
 
-    // Refresh re-decodes domains worth re-checking (skips comfortably
-    // far-from-expiry active ones -- see refresh::run) and, for any whose
-    // state actually changed, syncs its event history inline. At 1000
+    // Refresh re-decodes domains worth re-checking (throttled by time
+    // since last checked -- see refresh::run) and, for any whose state
+    // actually changed, syncs its event history inline. At 1000
     // addresses/request and 10 req/s this is well within the free-tier
     // rate limit -- see TONCENTER_RATE_LIMIT_RPS to raise it once on a
     // paid plan.
@@ -96,9 +96,20 @@ async fn main() -> anyhow::Result<()> {
         let collection = dns_collection_address.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5 * 60));
+            // Kept across passes for refresh::run's "worth re-checking"
+            // throttle -- see its docs for why this lives in memory
+            // rather than a DB column. Lost on restart, so the first
+            // pass after a restart re-checks every domain at once
+            // (bounded by TONCENTER_RATE_LIMIT_RPS, so still bounded in
+            // wall-clock time) rather than only the ones actually due --
+            // an acceptable one-time cost given how rarely this process
+            // restarts, in exchange for the throttle no longer requiring
+            // a per-check DB write.
+            let mut last_checked = std::collections::HashMap::new();
             loop {
                 interval.tick().await;
-                if let Err(err) = refresh::run(&client, &pool, &collection).await {
+                if let Err(err) = refresh::run(&client, &pool, &collection, &mut last_checked).await
+                {
                     tracing::error!(?err, "refresh pass failed");
                 }
             }
