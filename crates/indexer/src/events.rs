@@ -135,13 +135,18 @@ pub async fn sync_domain_events(
             }
         }
 
+        // Only write the cursor when it actually advanced -- a page with
+        // no transactions (the common case: most domains are dormant
+        // most passes) would otherwise rewrite this row with the exact
+        // value it already holds, which still costs Postgres a full row
+        // version plus WAL.
         if let Some(last) = page.transactions.last() {
             cursor = last.lt.parse::<i64>()? + 1;
+            diesel::update(domains::table.find(address))
+                .set(domains::events_synced_lt.eq(cursor))
+                .execute(&mut conn)
+                .await?;
         }
-        diesel::update(domains::table.find(address))
-            .set(domains::events_synced_lt.eq(cursor))
-            .execute(&mut conn)
-            .await?;
 
         if got < PAGE_SIZE {
             break;
